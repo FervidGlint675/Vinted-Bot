@@ -1,7 +1,6 @@
-"""Avvisa su Telegram quando su Vinted Italia esce un computer economico."""
+"""Avvisa su Telegram quando su eBay Italia esce un portatile economico."""
 import json
 import os
-import random
 import re
 import sys
 import time
@@ -11,14 +10,20 @@ import requests
 
 # --- Impostazioni che puoi cambiare ---
 PREZZO_MIN = 10
-PREZZO_MAX = 60
-RICERCHE = ["laptop", "notebook", "pc portatile", "macbook"]
+PREZZO_MAX = 60               # prezzo dell'oggetto, spedizione esclusa
+FEEDBACK_MIN_PERCENTO = 97    # percentuale minima di feedback positivi
+FEEDBACK_MIN_NUMERO = 10      # numero minimo di feedback del venditore
 
 # --- Segreti: arrivano dalle variabili d'ambiente, mai dal codice ---
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+EBAY_APP_ID = os.environ.get("EBAY_APP_ID", "").strip()
+EBAY_CERT_ID = os.environ.get("EBAY_CERT_ID", "").strip()
 
-SITO = "https://www.vinted.it"
+EBAY = "https://api.ebay.com"
+CATEGORIA = "175672"          # Notebook, laptop e portatili
+RICERCA = "(notebook, laptop, portatile, macbook, netbook, chromebook)"
+PER_RICAMBI = "7000"          # condizione eBay "per parti di ricambio / non funzionante"
 FILE_STATO = Path("stato.json")
 
 COMPUTER = re.compile(
@@ -34,6 +39,7 @@ GUASTO = re.compile(
     r"|non si accende|non parte|da (riparare|sistemare|aggiustare)|malfunzionant[ei]"
     r"|pezzi|schermo (rotto|crepato)|bloccato|icloud"
     r"|defekt|broken|for parts|not working|pour pi[eè]ces|hors service|no funciona"
+    r"|non testat\w+|da revisionare|difetto|bios lock\w*|password bios|as is|spares"
     r"|senza (hard disk|hdd|ssd|ram|schermo|batteria))\b")
 SCARTA = re.compile(
     r"\b(sol[oa] (la |il |lo )?(scatol\w+|custodia|caricat\w+|box)|scatola vuota|empty box"
@@ -42,14 +48,14 @@ SCARTA = re.compile(
     r"|porta ?(pc|laptop|notebook|computer|macbook)"
     r"|giocattolo|bambin[oi]|clementoni|vtech|lisciani|quaderno|taccuino|moleskine|agenda)\b")
 ACCESSORIO = re.compile(
-    r"\b(borsa|borsetta|custodia|cover|zaino|valigetta|caricat\w+|caricabatter\w+|alimentatore"
+    r"\b(borsa|borsetta|scheda madre|motherboard|cerniere?|coperchio|telaio|palmrest|ssd|memoria|custodia|cover|zaino|valigetta|caricat\w+|caricabatter\w+|alimentatore"
     r"|batteria|tastiera|mouse|supporto|base|scatola|box|case|sleeve|schermo|display|ram"
     r"|hard disk|cavo|adattatore|dock\w*|stand|adesiv\w+|sticker\w*|gioco|giochi|cd|dvd"
     r"|libro|webcam|cuffie|monitor|ventola|charger|housse|pochette|tracolla)\b")
 
 
-class Bloccato(Exception):
-    """Vinted ha rifiutato la richiesta: ci fermiamo e aspettiamo."""
+class ErroreEbay(Exception):
+    """eBay ha rifiutato la richiesta."""
 
 
 def titolo_valido(titolo):
@@ -64,20 +70,36 @@ def titolo_valido(titolo):
     return not (accessorio and accessorio.start() < trovato.start())
 
 
-def leggi_prezzo(annuncio, campo="price"):
-    valore = annuncio.get(campo)
-    if isinstance(valore, dict):
-        valore = valore.get("amount")
+def numero(valore):
     try:
         return float(valore)
     except (TypeError, ValueError):
         return None
 
 
+def prezzo_di(annuncio):
+    return numero((annuncio.get("price") or {}).get("value"))
+
+
+def annuncio_valido(a):
+    prezzo = prezzo_di(a)
+    if prezzo is None or not PREZZO_MIN <= prezzo <= PREZZO_MAX:
+        return False
+    if str(a.get("conditionId")) == PER_RICAMBI:
+        return False
+    venditore = a.get("seller") or {}
+    if (numero(venditore.get("feedbackPercentage")) or 0) < FEEDBACK_MIN_PERCENTO:
+        return False
+    if (numero(venditore.get("feedbackScore")) or 0) < FEEDBACK_MIN_NUMERO:
+        return False
+    return titolo_valido(a.get("title", ""))
+
+
 def carica_stato():
-    if FILE_STATO.exists():
-        return json.loads(FILE_STATO.read_text())
-    return {"visti": [], "avviato": False, "pausa_fino": 0, "blocchi": 0}
+    stato = json.loads(FILE_STATO.read_text()) if FILE_STATO.exists() else {}
+    if stato.get("fonte") != "ebay":  # riparte da zero dopo il passaggio da Vinted
+        stato = {"fonte": "ebay", "visti": [], "avviato": False, "errore": ""}
+    return stato
 
 
 def salva_stato(stato):
@@ -100,90 +122,90 @@ def telegram(testo):
     return True
 
 
-def scarica(sessione, url, **parametri):
-    r = sessione.get(url, params=parametri, timeout=20)
-    if r.status_code in (401, 403, 429):
-        raise Bloccato(f"codice {r.status_code}")
-    r.raise_for_status()
-    return r
-
-
 def cerca_annunci():
-    """Restituisce (annunci, motivo del blocco oppure None)."""
-    trovati = {}
-    with requests.Session() as s:
-        s.headers.update({"User-Agent": "vinted-bot-personale/1.0",
-                          "Accept-Language": "it-IT,it;q=0.9"})
-        try:
-            scarica(s, SITO + "/")
-            for testo in RICERCHE:
-                time.sleep(random.uniform(3, 6))
-                r = scarica(s, SITO + "/api/v2/catalog/items",
-                            search_text=testo, price_from=PREZZO_MIN,
-                            price_to=PREZZO_MAX, currency="EUR",
-                            order="newest_first", page=1, per_page=48)
-                for a in r.json().get("items", []):
-                    trovati[str(a["id"])] = a
-        except Bloccato as e:
-            return trovati, str(e)
-    return trovati, None
+    """Chiede a eBay i portatili appena messi in vendita."""
+    r = requests.post(
+        EBAY + "/identity/v1/oauth2/token", auth=(EBAY_APP_ID, EBAY_CERT_ID),
+        data={"grant_type": "client_credentials",
+              "scope": "https://api.ebay.com/oauth/api_scope"}, timeout=20)
+    if r.status_code in (400, 401, 403):
+        raise ErroreEbay(f"chiavi non accettate, codice {r.status_code}")
+    r.raise_for_status()
+    accesso = r.json()["access_token"]
+
+    r = requests.get(
+        EBAY + "/buy/browse/v1/item_summary/search",
+        headers={"Authorization": "Bearer " + accesso,
+                 "X-EBAY-C-MARKETPLACE-ID": "EBAY_IT"},
+        params={"q": RICERCA, "category_ids": CATEGORIA, "sort": "newlyListed",
+                "limit": 200,
+                "filter": f"price:[{PREZZO_MIN}..{PREZZO_MAX}],priceCurrency:EUR,"
+                          "buyingOptions:{FIXED_PRICE},deliveryCountry:IT"},
+        timeout=30)
+    if 400 <= r.status_code < 500:
+        raise ErroreEbay(f"ricerca rifiutata, codice {r.status_code}")
+    r.raise_for_status()
+    return r.json().get("itemSummaries", [])
 
 
-def messaggio(annuncio):
-    righe = ["💻 " + annuncio["title"], f"💶 {leggi_prezzo(annuncio):.2f} €"]
-    totale = leggi_prezzo(annuncio, "total_item_price")
-    if totale:
-        righe[1] += f" ({totale:.2f} € con protezione acquisti)"
-    if annuncio.get("status"):
-        righe.append("📦 " + str(annuncio["status"]))
-    link = annuncio.get("url") or f"/items/{annuncio['id']}"
-    righe.append(link if link.startswith("http") else SITO + link)
+def messaggio(a):
+    prezzo = prezzo_di(a)
+    righe = ["💻 " + a["title"], f"💶 {prezzo:.2f} €"]
+    opzioni = a.get("shippingOptions") or [{}]
+    spedizione = numero((opzioni[0].get("shippingCost") or {}).get("value"))
+    if spedizione is None:
+        righe[1] += " + spedizione da verificare"
+    elif spedizione == 0:
+        righe[1] += ", spedizione gratuita"
+    else:
+        righe[1] += f" + {spedizione:.2f} € spedizione = {prezzo + spedizione:.2f} €"
+    if a.get("condition"):
+        righe.append("📦 " + a["condition"])
+    v = a["seller"]
+    righe.append(f"⭐ Venditore: {v['feedbackPercentage']}% positivi "
+                 f"({v['feedbackScore']} feedback)")
+    righe.append(a.get("itemWebUrl", ""))
     return "\n".join(righe)
 
 
 def main():
     if not TOKEN or not CHAT_ID:
         sys.exit("Mancano TELEGRAM_TOKEN o TELEGRAM_CHAT_ID")
-    stato = carica_stato()
-    if time.time() < stato["pausa_fino"]:
-        print("In pausa dopo un blocco di Vinted")
+    if not EBAY_APP_ID or not EBAY_CERT_ID:
+        print("In attesa delle chiavi eBay (EBAY_APP_ID e EBAY_CERT_ID)")
         return
+    stato = carica_stato()
 
     try:
-        annunci, blocco = cerca_annunci()
-    except (requests.RequestException, ValueError) as e:
-        sys.exit(f"Errore nel leggere Vinted: {type(e).__name__}")
-
-    if blocco:
-        stato["blocchi"] += 1
-        ore = min(2 ** (stato["blocchi"] - 1), 24)
-        stato["pausa_fino"] = time.time() + ore * 3600
-        print(f"Vinted ha rifiutato la richiesta ({blocco}). Pausa di {ore} ore")
-        if stato["blocchi"] == 1:
-            telegram(f"⚠️ Vinted ha bloccato il controllo ({blocco}). Riprovo piu' tardi.")
-    else:
-        stato["blocchi"] = 0
+        annunci = cerca_annunci()
+    except ErroreEbay as e:
+        print("Errore eBay:", e)
+        # Avvisa una volta sola per ogni tipo di errore
+        if stato["errore"] != str(e) and telegram(f"⚠️ Errore eBay: {e}"):
+            stato["errore"] = str(e)
+            salva_stato(stato)
+        return
+    except (requests.RequestException, ValueError, KeyError) as e:
+        sys.exit(f"eBay non raggiungibile: {type(e).__name__}")
+    stato["errore"] = ""
 
     visti = set(stato["visti"])
-    nuovi = [a for i, a in annunci.items() if i not in visti]
+    nuovi = [a for a in annunci if a["itemId"] not in visti]
     inviati = 0
     if not stato["avviato"]:
         # Primo avvio: memorizza gli annunci gia' online senza inviarli tutti
-        if not blocco and telegram("✅ Bot attivo! Ti avviso dei nuovi computer "
-                                   f"fino a {PREZZO_MAX} €."):
+        if telegram(f"✅ Bot eBay attivo! Ho letto {len(annunci)} annunci. "
+                    f"Ti avviso dei nuovi portatili fino a {PREZZO_MAX} €."):
             stato["avviato"] = True
-            stato["visti"] += [str(a["id"]) for a in nuovi]
+            stato["visti"] += [a["itemId"] for a in reversed(nuovi)]
     else:
-        for a in sorted(nuovi, key=lambda a: int(a["id"])):
-            prezzo = leggi_prezzo(a)
-            buono = (prezzo is not None and PREZZO_MIN <= prezzo <= PREZZO_MAX
-                     and titolo_valido(a.get("title", "")))
-            if buono:
+        for a in reversed(nuovi):  # dal piu' vecchio al piu' recente
+            if annuncio_valido(a):
                 if not telegram(messaggio(a)):
                     continue  # non segnato come visto: riprova al prossimo giro
                 inviati += 1
                 time.sleep(1)
-            stato["visti"].append(str(a["id"]))
+            stato["visti"].append(a["itemId"])
 
     salva_stato(stato)
     print(f"Annunci letti: {len(annunci)}, nuovi: {len(nuovi)}, inviati: {inviati}")

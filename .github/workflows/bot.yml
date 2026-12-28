@@ -1,4 +1,4 @@
-name: Controlla Vinted
+name: Controlla eBay
 
 on:
   schedule:
@@ -30,6 +30,8 @@ jobs:
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          EBAY_APP_ID: ${{ secrets.EBAY_APP_ID }}
+          EBAY_CERT_ID: ${{ secrets.EBAY_CERT_ID }}
         run: python bot.py
 
       - name: Salva gli annunci visti
