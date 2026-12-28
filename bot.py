@@ -10,7 +10,7 @@ import requests
 
 # --- Impostazioni che puoi cambiare ---
 PREZZO_MIN = 10
-PREZZO_MAX = 60               # prezzo dell'oggetto, spedizione esclusa
+PREZZO_MAX = 120              # prezzo dell'oggetto, spedizione esclusa
 FEEDBACK_MIN_PERCENTO = 97    # percentuale minima di feedback positivi
 FEEDBACK_MIN_NUMERO = 10      # numero minimo di feedback del venditore
 
